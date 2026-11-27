@@ -172,8 +172,10 @@ def create_app(data_root: str | os.PathLike | None = None) -> Flask:
         n_raw = request.form.get("n") or "3"
         n = int(n_raw) if point == "after_block" else None
         store.arm_crash(point, n)
+        when = ("下次写块触发" if point == "write_data_before_parity"
+                else "下次迁移触发")
         return redirect(url_for("index",
-                                msg=f"已武装断电点 {point} n={n}，下次迁移触发"))
+                                msg=f"已武装断电点 {point} n={n}，{when}"))
 
     @app.post("/web/crash/disarm")
     def web_disarm():

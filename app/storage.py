@@ -14,6 +14,10 @@ RAID 扩容演练 —— 存储与迁移引擎（与 Web 框架无关）。
 
 持久化与崩溃安全：
     * 所有块文件 / 状态文件均 “同目录临时文件 + fsync + rename + fsync目录”；
+    * 普通写块采用“写意图日志 + 数据 + 校验”两段提交：先耐久写意图
+      state/write_intents/block-N.json，再写数据，最后重算并落盘 XOR，
+      成功后才删意图；断电重启时凭残留意图只重算受影响条带的校验，
+      没有意图的条带绝不改动，原有校验错误照常上报；
     * 迁移进度 migration_state.json 逐块落盘，重启后从已完成进度续迁；
     * 组切换前在组写锁内按旧盘内容做最终对账，保证已确认写入不丢；
     * 提交标记（committed）原子落盘后才删除旧块，崩溃在回收阶段也可重启补回收。
@@ -60,7 +64,9 @@ for _g in GROUPS:
 NEW_ZERO_STRIPES = [4, 5]
 
 CRASH_POINTS = ("after_block", "new_data_before_parity",
-                "after_parity_before_commit", "after_commit_before_reclaim")
+                "after_parity_before_commit", "after_commit_before_reclaim",
+                # 普通写块：数据文件已落盘、该条带 XOR 尚未更新时断电
+                "write_data_before_parity")
 
 
 # ---------------------------------------------------------------------------
@@ -197,6 +203,7 @@ class RaidStore:
         self.state_dir = self.root / "state"
         self.state_path = self.state_dir / "migration_state.json"
         self.arm_path = self.state_dir / "crash_arm.json"
+        self.intent_dir = self.state_dir / "write_intents"
 
         self._state_lock = threading.RLock()
         self._step_lock = threading.Lock()
@@ -209,6 +216,11 @@ class RaidStore:
 
         self.crash_arm: Optional[Dict[str, Any]] = None
         self.state: Dict[str, Any] = {}
+        # 本次启动的写块断电恢复报告（供网页/状态接口展示）
+        self.write_recovery: Dict[str, Any] = {
+            "recovered_at": None, "repaired_stripes": [],
+            "intents": [], "bad_intents": [],
+        }
 
         # 确定性“迁移中”栅栏：复制完组内第 pause_after 块后阻塞迁移线程，
         # 直到 resume 或超时；期间 HTTP 其他请求/其他组读写照常。
@@ -277,6 +289,7 @@ class RaidStore:
             self.disk_dir(i).mkdir(parents=True, exist_ok=True)
             (self.disk_dir(i) / "old").mkdir(parents=True, exist_ok=True)
         self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.intent_dir.mkdir(parents=True, exist_ok=True)
 
         self._cleanup_temp_files()
         self._load_crash_arm()
@@ -284,6 +297,9 @@ class RaidStore:
         if self.state_path.exists():
             with open(self.state_path, "r", encoding="utf-8") as f:
                 self.state = json.load(f)
+            # 先修复普通写块留下的断电窗口（此时没有任何并发请求），
+            # 再处理迁移提交/回收窗口：保证开放读写前所有条带重新一致。
+            self._recover_pending_writes()
             self._recover()
         else:
             self.state = self._initial_state()
@@ -320,15 +336,18 @@ class RaidStore:
 
     def _cleanup_temp_files(self) -> None:
         """清理崩溃残留的 .tmp-* 文件（rename 协议下不会影响已提交文件）。"""
+        folders = []
         for i in range(1, 5):
-            for folder in (self.disk_dir(i), self.disk_dir(i) / "old"):
-                if not folder.exists():
-                    continue
-                for p in folder.glob(".tmp-*"):
-                    try:
-                        p.unlink()
-                    except OSError:
-                        pass
+            folders.extend((self.disk_dir(i), self.disk_dir(i) / "old"))
+        folders.extend((self.state_dir, self.intent_dir))
+        for folder in folders:
+            if not folder.exists():
+                continue
+            for p in folder.glob(".tmp-*"):
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
 
     def _save_state(self) -> None:
         """调用方一般已持有 _state_lock；原子写整个状态文件。"""
@@ -368,6 +387,102 @@ class RaidStore:
             pp = self.new_parity_path(t)
             if not pp.exists():
                 atomic_write(pp, zero)
+
+    # ---------------- 普通写块的写意图日志与断电恢复 ----------------
+
+    def _intent_path(self, n: int) -> Path:
+        return self.intent_dir / f"block-{n}.json"
+
+    def _begin_write_intent(self, n: int, layout: str,
+                            stripe: int, role: int) -> None:
+        """数据落盘前耐久登记写意图。重启后凭它识别“写了一半”的条带。"""
+        payload = {
+            "block": n,
+            "layout": layout,
+            "stripe": stripe,
+            "role": role,
+            "group": self.group_of_block(n),
+            "started_at": _utc_now(),
+        }
+        atomic_write(self._intent_path(n),
+                     json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+    def _end_write_intent(self, n: int) -> None:
+        """数据与校验都已 fsync 后，删除写意图并 fsync 目录。"""
+        try:
+            self._intent_path(n).unlink()
+            fsync_dir(self.intent_dir)
+        except FileNotFoundError:
+            pass
+
+    def _repair_stripe_parity(self, layout: str, stripe: int) -> None:
+        """按盘上现有数据重算并原子落盘一个条带的 XOR（数据块保持不动）。"""
+        if layout == "new":
+            width = NEW_DATA_WIDTH
+            data_paths = [self.new_data_path(stripe, j)
+                          for j in range(width)]
+            parity_path = self.new_parity_path(stripe)
+        else:
+            width = OLD_DATA_WIDTH
+            data_paths = [self.old_data_path(stripe, j)
+                          for j in range(width)]
+            parity_path = self.old_parity_path(stripe)
+        data = [self._read_block_file(p, self.block_size) for p in data_paths]
+        atomic_write(parity_path, xor_blocks(data, self.block_size))
+
+    def _recover_pending_writes(self) -> None:
+        """重启恢复普通写块的断电窗口。
+
+        只处理写意图日志里登记过的条带：按盘上数据重算 XOR，使条带重新
+        一致。数据文件一律不回改——已落盘的新值视为该笔写入的结果
+        （若断电发生在数据 rename 之前，盘上自然还是旧值，重算结果同样
+        一致）。没有写意图的条带绝不触碰，原有校验错误保留并继续上报。
+        """
+        report = self.write_recovery
+        if not self.intent_dir.exists():
+            return
+        repaired: set = set()
+        for p in sorted(self.intent_dir.glob("block-*.json")):
+            try:
+                intent = json.loads(p.read_text(encoding="utf-8"))
+                n = int(intent["block"])
+                layout = str(intent["layout"])
+                stripe = int(intent["stripe"])
+                if not 0 <= n < TOTAL_BLOCKS or layout not in ("old", "new"):
+                    raise ValueError("bad intent fields")
+                gid = self.group_of_block(n)
+                # 块号→几何是确定性的，以当前状态机重新定位为准，
+                # 意图里记录的布局仅作交叉核对。
+                current_layout = "new" if self.uses_new_layout(gid) else "old"
+                if current_layout == "new":
+                    t, _j = divmod(n, NEW_DATA_WIDTH)
+                    self._repair_stripe_parity("new", t)
+                    key = ("new", t)
+                else:
+                    s, _role = divmod(n, OLD_DATA_WIDTH)
+                    self._repair_stripe_parity("old", s)
+                    key = ("old", s)
+                if key not in repaired:
+                    repaired.add(key)
+                    report["repaired_stripes"].append(
+                        {"layout": key[0], "stripe": key[1]})
+                report["intents"].append(n)
+                p.unlink()
+                fsync_dir(self.intent_dir)
+            except (OSError, ValueError, KeyError, json.JSONDecodeError):
+                # 损坏的意图无法安全判定，保留现场并在状态里报告，
+                # 绝不盲目重算（避免掩盖真实的校验错误）。
+                report["bad_intents"].append(p.name)
+        if report["intents"] or report["bad_intents"]:
+            report["recovered_at"] = _utc_now()
+            self.state["last_write_recovery"] = {
+                "recovered_at": report["recovered_at"],
+                "blocks": sorted(report["intents"]),
+                "repaired_stripes": report["repaired_stripes"],
+                "bad_intents": report["bad_intents"],
+            }
+            with self._state_lock:
+                self._save_state()
 
     # ---------------- 崩溃注入 ----------------
 
@@ -548,7 +663,11 @@ class RaidStore:
             if self.uses_new_layout(gid):
                 t, j = divmod(n, NEW_DATA_WIDTH)
                 with self._stripe_lock(("new", t)):
+                    # 两段提交：先耐久写意图，再写数据，最后更新 XOR。
+                    self._begin_write_intent(n, "new", t, j)
                     atomic_write(self.new_data_path(t, j), data)
+                    # 断电注入点：数据已落盘、新 XOR 尚未写
+                    self._maybe_crash("write_data_before_parity")
                     stripes = [
                         self._read_block_file(self.new_data_path(t, k),
                                              self.block_size)
@@ -556,18 +675,23 @@ class RaidStore:
                     ]
                     parity = xor_blocks(stripes, self.block_size)
                     atomic_write(self.new_parity_path(t), parity)
+                    self._end_write_intent(n)
                 return {"layout": "new", "stripe": t, "role": j,
                         "bytes": len(payload)}
 
             s, role = divmod(n, OLD_DATA_WIDTH)
             with self._stripe_lock(("old", s)):
+                self._begin_write_intent(n, "old", s, role)
                 atomic_write(self.old_data_path(s, role), data)
+                # 断电注入点：数据已落盘、旧 XOR 尚未写
+                self._maybe_crash("write_data_before_parity")
                 d0 = self._read_block_file(self.old_data_path(s, 0),
                                            self.block_size)
                 d1 = self._read_block_file(self.old_data_path(s, 1),
                                            self.block_size)
                 parity = xor_blocks([d0, d1], self.block_size)
                 atomic_write(self.old_parity_path(s), parity)
+                self._end_write_intent(n)
             return {"layout": "old", "stripe": s, "role": role,
                     "bytes": len(payload)}
         finally:
@@ -807,6 +931,7 @@ class RaidStore:
             "crash_arm": self.crash_arm,
             "paused": bool(self.paused),
             "pause_after": self._pause_after,
+            "write_recovery": self.write_recovery,
             "data_root": str(self.root),
         }
 

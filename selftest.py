@@ -10,7 +10,9 @@
      - 续迁只搬剩余 2 块，完成切换+回收，6 个新零块开放；
   4) 第二个断电点 after_parity_before_commit 的重启恢复；
   5) 迁移途中外部 SIGKILL -9 强杀后的重启续迁；
-  6) 绕过应用，直接按盘上文件重算 XOR 核对全部新条带。
+  6) 普通写块在“数据落盘后、XOR 更新前”断电（旧 2+1 与新 3+1 两种条带、
+     扩容未完成时续迁、原有校验错误保留、无钩子硬杀等效现场）的重启恢复；
+  7) 绕过应用，直接按盘上文件重算 XOR 核对全部新条带。
 
 用法：
   python3 selftest.py
@@ -707,6 +709,293 @@ def scenario_crash_after_commit(base: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# 场景 5：普通写块在“数据落盘后、XOR 更新前”断电的重启恢复
+# ---------------------------------------------------------------------------
+
+def _write_intent_file(data_root: Path, n: int, layout: str,
+                       stripe: int, role: int, group: str) -> None:
+    """不经过应用，直接在盘上构造一个“写中断”现场（确定性，不依赖时序）。"""
+    p = data_root / "state" / "write_intents" / f"block-{n}.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(
+        {"block": n, "layout": layout, "stripe": stripe,
+         "role": role, "group": group, "started_at": "test"}).encode()
+    tmp = p.with_name(".tmp-test-intent")
+    tmp.write_bytes(payload)
+    os.replace(tmp, p)
+
+
+def _old_data_file(data_root: Path, b: int) -> Path:
+    s, role = divmod(b, 2)
+    return data_root / f"disk{role + 1}" / "old" / f"s{s}_d{role}.bin"
+
+
+def _new_data_file(data_root: Path, b: int) -> Path:
+    t, j = divmod(b, 3)
+    return data_root / f"disk{j + 1}" / f"t{t}_d{j}.bin"
+
+
+def _pad(text: str) -> bytes:
+    raw = text.encode()
+    return raw + bytes(BLOCK_SIZE - len(raw))
+
+
+def scenario_write_crash_recovery(base: Path) -> None:
+    print("\n=== 场景5：普通写块断电（数据后/校验前）恢复，旧条带+新条带 ===")
+
+    # --- 5a 旧 2+1 条带：武装写断电点，HTTP 写块触发，重启恢复 ---
+    data_root = base / "data5a"
+    srv = Server(data_root, delay_ms=0, tag="s5a")
+    try:
+        srv.wait_up()
+        expected = {b: f"wcrash-base-{b}" for b in range(12)}
+        for b, text in expected.items():
+            st, _ = srv.request("POST", f"/api/blocks/{b}/write",
+                                {"data": text})
+            if st != 200:
+                check(f"5a 预写块{b}", False)
+        check("5a 12 块预写完成", True)
+        # 正常写入不应残留写意图
+        leftovers = list((data_root / "state" / "write_intents").glob("*"))
+        check("5a 正常写入后写意图目录无残留", not leftovers,
+              f"{[p.name for p in leftovers]}")
+
+        st, arm = srv.request(
+            "POST", "/api/admin/arm-crash",
+            {"point": "write_data_before_parity"})
+        check("5a 武装写块断电点", st == 200
+              and arm["armed"]["point"] == "write_data_before_parity")
+
+        err_name = srv.request_expect_death(
+            "POST", "/api/blocks/2/write", {"data": "wcrash-块2-新值"})
+        rc = srv.wait_exit(code=42)
+        check("5a 写块在数据后/校验前以 42 硬退出",
+              rc == 42 and err_name != "NO_ERROR",
+              f"rc={rc} exc={err_name}")
+
+        # 断电现场：意图在、新数据在、旧校验尚未更新
+        check("5a 断电现场保留写意图 block-2",
+              (data_root / "state" / "write_intents" / "block-2.json").exists())
+        check("5a 新数据已落盘",
+              _old_data_file(data_root, 2).read_bytes().rstrip(b"\x00")
+              == "wcrash-块2-新值".encode())
+        check("5a 一次性武装文件已删除",
+              not (data_root / "state" / "crash_arm.json").exists())
+
+        srv.stop()
+        srv = Server(data_root, delay_ms=0, tag="s5ar")
+        srv.wait_up()
+        st, status = srv.request("GET", "/api/status")
+        rec = status["write_recovery"]
+        check("5a 重启报告恢复了块2与旧条带 s1",
+              rec["intents"] == [2]
+              and rec["repaired_stripes"] == [{"layout": "old", "stripe": 1}])
+        st, resp = srv.request("GET", "/api/blocks/2")
+        check("5a 中断写取新值且可读回",
+              st == 200 and resp["text"] == "wcrash-块2-新值")
+        expected[2] = "wcrash-块2-新值"
+        check_all_expected(srv, expected, "5a 重启后")
+        st, resp = srv.request("GET", "/api/verify")
+        check("5a 重启后全部在线条带校验重新一致", resp["ok"],
+              str([(c["layout"], c["stripe"], c["ok"])
+                   for c in resp["stripes"]]))
+        check("5a 恢复后写意图已清空",
+              not list((data_root / "state" / "write_intents").glob("*")))
+        # 恢复后该条带可继续正常读写
+        write_read_check(srv, 3, "wcrash-恢复后再写块3", expected)
+        st, resp = srv.request("GET", "/api/verify")
+        check("5a 恢复后再写仍校验正确", resp["ok"])
+        srv.stop()
+    finally:
+        srv.stop()
+
+    # --- 5b 新 3+1 条带：扩容完成后的写中断 ---
+    data_root = base / "data5b"
+    srv = Server(data_root, delay_ms=0, tag="s5b")
+    try:
+        srv.wait_up()
+        st, _ = srv.request("POST", "/api/migrate/step", {"group": "A"})
+        check("5b A 组迁移完成", st == 200)
+        st, _ = srv.request("POST", "/api/migrate/step", {"group": "B"})
+        st, status = srv.request("GET", "/api/status")
+        check("5b 扩容完成、新块开放",
+              status["new_blocks_unlocked"] is True)
+        st, _ = srv.request("POST", "/api/blocks/14/write",
+                            {"data": "wcrash-新条带-基线14"})
+        check("5b 预写块14", st == 200)
+
+        srv.request("POST", "/api/admin/arm-crash",
+                    {"point": "write_data_before_parity"})
+        err_name = srv.request_expect_death(
+            "POST", "/api/blocks/14/write",
+            {"data": "wcrash-新条带-断电新值14"})
+        rc = srv.wait_exit(code=42)
+        check("5b 新条带写块断电 rc=42", rc == 42 and err_name != "NO_ERROR")
+
+        srv.stop()
+        srv = Server(data_root, delay_ms=0, tag="s5br")
+        srv.wait_up()
+        st, status = srv.request("GET", "/api/status")
+        rec = status["write_recovery"]
+        # 块14 -> t4, role2
+        check("5b 恢复报告指向新条带 t4",
+              rec["intents"] == [14]
+              and rec["repaired_stripes"] == [{"layout": "new", "stripe": 4}],
+              str(rec))
+        st, resp = srv.request("GET", "/api/blocks/14")
+        check("5b 新条带中断写保留新值",
+              resp["text"] == "wcrash-新条带-断电新值14")
+        st, resp = srv.request("GET", "/api/verify")
+        check("5b 重启后 t0..t5 全部校验一致", resp["ok"],
+              str([(c["stripe"], c["ok"]) for c in resp["stripes"]]))
+        direct_xor_check(data_root)
+        srv.stop()
+    finally:
+        srv.stop()
+
+    # --- 5c 恢复只动登记条带：其他条带原有校验错误必须继续上报 ---
+    data_root = base / "data5c"
+    srv = Server(data_root, delay_ms=0, tag="s5c")
+    try:
+        srv.wait_up()
+        for b in range(12):
+            srv.request("POST", f"/api/blocks/{b}/write",
+                        {"data": f"wcrash5c-{b}"})
+        srv.stop()
+    finally:
+        srv.stop()
+    # 直接破坏 s4（块8/9）的盘上校验，且不登记写意图 -> 属于“原有错误”
+    bad_p = data_root / "disk4" / "old" / "s4_p.bin"
+    tmp = bad_p.with_name(".tmp-bad-parity")
+    tmp.write_bytes(b"\x5a" * BLOCK_SIZE)
+    os.replace(tmp, bad_p)
+    # 同时给块0构造真实写中断（意图+新数据、旧校验）
+    _write_intent_file(data_root, 0, "old", 0, 0, "A")
+    _old_data_file(data_root, 0).write_bytes(_pad("wcrash5c-块0-中断新值"))
+
+    srv = Server(data_root, delay_ms=0, tag="s5cr")
+    try:
+        srv.wait_up()
+        st, status = srv.request("GET", "/api/status")
+        check("5c 仅登记的 s0 被自动修复",
+              status["write_recovery"]["repaired_stripes"]
+              == [{"layout": "old", "stripe": 0}])
+        st, resp = srv.request("GET", "/api/blocks/0")
+        check("5c 中断写的块0新值保留",
+              resp["text"] == "wcrash5c-块0-中断新值")
+        st, verify = srv.request("GET", "/api/verify")
+        bad = sorted((c["layout"], c["stripe"])
+                     for c in verify["stripes"] if not c["ok"])
+        check("5c 原有错误 s4 仍被报告，其余条带全绿",
+              not verify["ok"] and bad == [("old", 4)], str(bad))
+        srv.stop()
+    finally:
+        srv.stop()
+
+    # --- 5d 扩容未完成时写断电：迁移检查点保留，续迁保住恢复后的块值 ---
+    data_root = base / "data5d"
+    srv = Server(data_root, delay_ms=300, tag="s5d")
+    try:
+        srv.wait_up()
+        expected = {b: f"wcrash5d-base-{b}" for b in range(12)}
+        for b, text in expected.items():
+            srv.request("POST", f"/api/blocks/{b}/write", {"data": text})
+        # A 组先迁完，B 组迁到 3/6 时挂起，制造“扩容尚未完成”现场
+        st, _ = srv.request("POST", "/api/migrate/step", {"group": "A"})
+        check("5d A 组先完成", st == 200)
+        st, _ = srv.request("POST", "/api/migrate/pause", {"after": 3})
+        check("5d 武装暂停 after=3", st == 200)
+        result: Dict[str, Any] = {}
+
+        def run_step_b():
+            try:
+                result["resp"] = srv.request(
+                    "POST", "/api/migrate/step", {"group": "B"}, timeout=30)
+            except Exception as e:  # noqa: BLE001
+                result["exc"] = e
+
+        th = threading.Thread(target=run_step_b)
+        th.start()
+        srv.wait_status(
+            lambda x: x["groups"][1]["state"] == "copying"
+            and x["groups"][1]["copied_count"] == 3)
+        # 迁移进行中对 B 组旧条带写块并断电（块6 -> s3）
+        srv.request("POST", "/api/admin/arm-crash",
+                    {"point": "write_data_before_parity"})
+        err_name = srv.request_expect_death(
+            "POST", "/api/blocks/6/write", {"data": "wcrash5d-块6-断电新值"})
+        rc = srv.wait_exit(code=42)
+        check("5d 迁移中写块断电 rc=42", rc == 42 and err_name != "NO_ERROR")
+        th.join(timeout=5)
+
+        state = json.loads(
+            (data_root / "state" / "migration_state.json").read_text())
+        check("5d 断电后 B 组迁移进度 3/6 保留",
+              state["groups"]["B"]["state"] == "copying"
+              and sum(state["groups"]["B"]["copied"]) == 3)
+
+        srv.stop()
+        srv = Server(data_root, delay_ms=80, tag="s5dr")
+        srv.wait_up()
+        st, status = srv.request("GET", "/api/status")
+        check("5d 重启后迁移进度仍是 3/6",
+              status["groups"][1]["copied_count"] == 3
+              and status["groups"][1]["state"] == "copying")
+        check("5d 重启恢复登记了旧条带 s3",
+              status["write_recovery"]["repaired_stripes"]
+              == [{"layout": "old", "stripe": 3}])
+        st, resp = srv.request("GET", "/api/blocks/6")
+        check("5d 恢复后块6读到断电前新值",
+              resp["text"] == "wcrash5d-块6-断电新值")
+        expected[6] = "wcrash5d-块6-断电新值"
+        st, verify = srv.request("GET", "/api/verify")
+        check("5d 续迁前在线条带全部校验一致（A新+B旧）", verify["ok"],
+              str([(c["layout"], c["stripe"], c["ok"])
+                   for c in verify["stripes"]]))
+
+        st, rep = srv.request("POST", "/api/migrate/step", {"group": "B"})
+        check("5d 续迁跳过前3块并完成切换",
+              st == 200 and rep.get("switched") is True
+              and sorted(rep.get("skipped_done", [])) == [6, 7, 8],
+              str(rep)[:200])
+        check_all_expected(srv, expected, "5d 续迁完成")
+        st, verify = srv.request("GET", "/api/verify")
+        check("5d 续迁后全部条带校验正确、新块开放",
+              verify["ok"]
+              and srv.request("GET", "/api/status")[1]["new_blocks_unlocked"])
+        direct_xor_check(data_root)
+        srv.stop()
+    finally:
+        srv.stop()
+
+    # --- 5e 无钩子硬杀等效现场（意图+数据、无校验），重启同样恢复 ---
+    data_root = base / "data5e"
+    srv = Server(data_root, delay_ms=0, tag="s5e")
+    try:
+        srv.wait_up()
+        for b in range(12):
+            srv.request("POST", f"/api/blocks/{b}/write",
+                        {"data": f"wcrash5e-base-{b}"})
+        srv.stop()
+    finally:
+        srv.stop()
+    # 模拟任意时刻 SIGKILL：写意图与新数据留下、parity 未更新
+    _write_intent_file(data_root, 11, "old", 5, 1, "B")
+    _old_data_file(data_root, 11).write_bytes(_pad("wcrash5e-块11-硬杀新值"))
+    srv = Server(data_root, delay_ms=0, tag="s5er")
+    try:
+        srv.wait_up()
+        st, resp = srv.request("GET", "/api/blocks/11")
+        check("5e 硬杀重启后块11新值保留",
+              resp["text"] == "wcrash5e-块11-硬杀新值")
+        st, verify = srv.request("GET", "/api/verify")
+        check("5e 硬杀重启后校验全部一致", verify["ok"])
+        srv.stop()
+    finally:
+        srv.stop()
+
+
+# ---------------------------------------------------------------------------
 # 主入口
 # ---------------------------------------------------------------------------
 
@@ -728,6 +1017,7 @@ def main() -> int:
     scenario_crash_after_parity(base)
     scenario_crash_after_commit(base)
     scenario_sigkill(base)
+    scenario_write_crash_recovery(base)
 
     print("\n" + "=" * 64)
     print(f"结果：{PASS_COUNT} 通过，{FAIL_COUNT} 失败")

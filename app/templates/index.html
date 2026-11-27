@@ -108,6 +108,7 @@
     <form class="row" method="post" action="{{ url_for('web_arm_crash') }}">
       <label>断电点
         <select name="point">
+          <option value="write_data_before_parity">普通写块：数据已落盘、XOR 校验更新前</option>
           <option value="after_block">每块检查点后（指定第 n 块后）</option>
           <option value="new_data_before_parity">新数据写齐、新校验未写</option>
           <option value="after_parity_before_commit">新校验已写、切换提交前</option>
@@ -125,9 +126,27 @@
           onsubmit="return confirm('立即硬杀服务进程（模拟直接拔电）？容器 restart 策略或手动重启后恢复。');">
       <button class="danger">⚡ 立即切断电源（os._exit）</button>
     </form>
-    <p class="hint">武装后执行对应迁移步，进程会在新条带写齐前以状态码 42 硬退出；重新启动后可读回已确认写入，并从检查点续迁。</p>
+    <p class="hint">武装后执行对应操作，进程会以状态码 42 硬退出（写块武装则在下一次网页/API 写块时触发）；重新启动后先凭写意图日志把受影响条带的数据与 XOR 重新对齐，再开放读写，已确认写入不丢。</p>
   </div>
 </section>
+
+{% if st.write_recovery and st.write_recovery.recovered_at %}
+<section class="panel">
+  <h2>🩹 本次启动的写块断电恢复</h2>
+  <p>
+    恢复时间 <span class="mono small">{{ st.write_recovery.recovered_at }}</span> ·
+    残留写意图块 <span class="mono">{{ st.write_recovery.intents }}</span> ·
+    已重新对齐条带
+    {% for c in st.write_recovery.repaired_stripes %}
+      <span class="badge ok">{{ '旧 2+1' if c.layout == 'old' else '新 3+1' }} #{{ c.stripe }}</span>
+    {% else %}<span class="muted">无</span>{% endfor %}
+    {% if st.write_recovery.bad_intents %}
+      <span class="badge bad">损坏意图（未自动处理）：{{ st.write_recovery.bad_intents }}</span>
+    {% endif %}
+  </p>
+  <p class="hint">恢复只重算写意图登记过的条带校验，数据块未回改；其他条带若原本就有校验错误，仍在下方“③ 盘上校验块核对”中如实报告。</p>
+</section>
+{% endif %}
 
 <section class="panel">
   <h2>③ 盘上校验块核对（直接读四个持久目录重算 XOR）
